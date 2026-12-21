@@ -45,11 +45,14 @@ class NoRedirects(HTTPRedirectHandler):
         return None
 
 
-def request_json(url, *, form=None, body=None, token=None):
+def request_json(url, *, form=None, body=None, token=None, image_upload=None):
     request = Request(url, headers={"Accept": "application/json"})
     if token:
         request.add_header("Authorization", f"Bearer {token}")
-    if form is not None:
+    if image_upload is not None:
+        content_type, request.data = image_upload
+        request.add_header("Content-Type", content_type)
+    elif form is not None:
         request.data = urlencode(form).encode("ascii")
         request.add_header("Content-Type", "application/x-www-form-urlencoded")
     elif body is not None:
@@ -65,7 +68,7 @@ def request_json(url, *, form=None, body=None, token=None):
             message += " Sign in again with `uv run yatta.py login`."
         elif token and error.code in (401, 403):
             message += " Check your developer app scopes and sign in again."
-        elif body is not None and error.code == 400:
+        elif (body is not None or image_upload is not None) and error.code == 400:
             try:
                 detail = json.load(error).get("error", {})
                 if isinstance(detail, dict):
@@ -276,48 +279,29 @@ def upload_audio(audio, content_type, token):
     raise YattaError("Yoto is still transcoding the recording after two minutes.")
 
 
-def publish_recording(path, token, *, title, track_title, card_id=None):
+def check_audio(path):
     content_type = AUDIO_TYPES.get(path.suffix.lower())
     if content_type is None:
         raise YattaError("Use an .m4a Voice Memo, an .mp3 file, or a .wav file.")
     if not path.is_file() or not 0 < path.stat().st_size <= MAX_TRACK_BYTES:
         raise YattaError("Choose a nonempty audio file no larger than 100 MB.")
-    track_title = (track_title if track_title is not None else path.stem).strip()
-    if not track_title or (card_id is None and not 1 <= len(title.strip()) <= 140):
-        raise YattaError("Supply a track title and, for a new playlist, a title of 1–140 characters.")
-    if card_id is not None and not re.fullmatch(r"[a-zA-Z0-9]{5}", card_id):
-        raise YattaError("Use the five-character card ID from `uv run yatta.py playlists`.")
+    return content_type
 
-    cards = request_json(f"{API_URL}/content/mine", token=token)["cards"]
-    if card_id is None:
-        title = title.strip()
-        if any(card["title"].casefold() == title.casefold() for card in cards):
-            raise YattaError("A playlist with that title already exists. Use its card ID to append.")
-    elif all(card["cardId"] != card_id for card in cards):
-        raise YattaError("That card ID is absent from your own Make Your Own playlists.")
 
-    audio = path.read_bytes()
-    key = hashlib.sha256(track_title.encode() + b"\0" + audio).hexdigest()[:20]
-    if card_id is not None:
-        card = get_playlist(card_id, token)["card"]
-        if any(chapter["key"] == key for chapter in card["content"]["chapters"]):
-            print(f"{card_id}\t{card['title']}\tTrack already present")
-            return
+def recording_key(track_title, audio):
+    return hashlib.sha256(track_title.encode() + b"\0" + audio).hexdigest()[:20]
 
-    transcode = upload_audio(audio, content_type, token)
+
+def new_card(title):
+    return {"title": title, "metadata": {}, "content": {"chapters": [], "playbackType": "linear"}}
+
+
+def add_chapter(card, key, track_title, transcode, icon=DEFAULT_ICON):
+    chapters = card["content"]["chapters"]
     info = transcode["transcodedInfo"]
     duration, size = info["duration"], info["fileSize"]
     if not 0 < duration <= 3600 or not 0 < size <= MAX_TRACK_BYTES:
         raise YattaError("The transcoded recording exceeds Yoto's per-track limits or is empty.")
-    if card_id is None:
-        card = {"title": title, "metadata": {}, "content": {"chapters": [], "playbackType": "linear"}}
-    else:
-        # Read again after transcoding so we include edits made during the upload.
-        card = get_playlist(card_id, token)["card"]
-    chapters = card["content"]["chapters"]
-    if any(chapter["key"] == key for chapter in chapters):
-        print(f"{card_id}\t{card['title']}\tTrack already present")
-        return
     tracks = [track for chapter in chapters for track in chapter["tracks"]]
     media = card.setdefault("metadata", {}).setdefault("media", {})
     total_duration = sum(track.get("duration") or 0 for track in tracks) + duration
@@ -327,17 +311,189 @@ def publish_recording(path, token, *, title, track_title, card_id=None):
     media.update(duration=total_duration, fileSize=total_size, readableFileSize=round(total_size / 1048576, 1))
 
     fields = {"key": key, "title": track_title, "overlayLabel": str(len(chapters) + 1),
-              "duration": duration, "fileSize": size, "display": {"icon16x16": DEFAULT_ICON}}
+              "duration": duration, "fileSize": size, "display": {"icon16x16": icon}}
     track = {**fields, "trackUrl": f"yoto:#{transcode['transcodedSha256']}", "type": "audio",
              "uid": "", "format": info["format"]}
     if info.get("channels") in ("mono", "stereo"):
         track["channels"] = info["channels"]
     chapters.append({**fields, "tracks": [track]})
+
+
+def save_card(card, token, card_id=None):
     payload = request_json(f"{API_URL}/content", token=token, body=card)["card"]
     saved_id = payload["cardId"]
     if card_id is not None and saved_id != card_id:
         raise YattaError(f"Yoto returned a different playlist ID ({saved_id}) after the append.")
-    print(f"{saved_id}\t{payload['title']}\t{track_title}")
+    return saved_id, payload["title"]
+
+
+def check_new_title(title, cards):
+    if any(card["title"].strip().casefold() == title.casefold() for card in cards):
+        raise YattaError("A playlist with that title already exists. Use its card ID to append.")
+
+
+def publish_recording(path, token, *, title, track_title, card_id=None):
+    content_type = check_audio(path)
+    track_title = (track_title if track_title is not None else path.stem).strip()
+    if not track_title or (card_id is None and not 1 <= len(title.strip()) <= 140):
+        raise YattaError("Supply a track title and, for a new playlist, a title of 1–140 characters.")
+    if card_id is not None and not re.fullmatch(r"[a-zA-Z0-9]{5}", card_id):
+        raise YattaError("Use the five-character card ID from `uv run yatta.py playlists`.")
+
+    cards = request_json(f"{API_URL}/content/mine", token=token)["cards"]
+    if card_id is None:
+        title = title.strip()
+        check_new_title(title, cards)
+    elif all(card["cardId"] != card_id for card in cards):
+        raise YattaError("That card ID is absent from your own Make Your Own playlists.")
+
+    audio = path.read_bytes()
+    key = recording_key(track_title, audio)
+    if card_id is not None:
+        card = get_playlist(card_id, token)["card"]
+        if any(chapter["key"] == key for chapter in card["content"]["chapters"]):
+            print(f"{card_id}\t{card['title']}\tTrack already present")
+            return
+
+    transcode = upload_audio(audio, content_type, token)
+    if card_id is None:
+        card = new_card(title)
+    else:
+        # Read again after transcoding so we include edits made during the upload.
+        card = get_playlist(card_id, token)["card"]
+    chapters = card["content"]["chapters"]
+    if any(chapter["key"] == key for chapter in chapters):
+        print(f"{card_id}\t{card['title']}\tTrack already present")
+        return
+    add_chapter(card, key, track_title, transcode)
+    saved_id, saved_title = save_card(card, token, card_id)
+    print(f"{saved_id}\t{saved_title}\t{track_title}")
+
+
+ICON_TYPES = {".png": "image/png", ".gif": "image/gif", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}
+
+
+def upload_icon(path, token):
+    data = path.read_bytes()
+    # Preserve pixels on native 16x16 RGBA PNGs. Yoto converts other sizes and formats.
+    native = (data.startswith(b"\x89PNG\r\n\x1a\n") and
+              data[16:26] == bytes([0, 0, 0, 16, 0, 0, 0, 16, 8, 6]))
+    query = urlencode({"autoConvert": "false" if native else "true", "filename": path.stem})
+    result = request_json(f"{API_URL}/media/displayIcons/user/me/upload?{query}",
+                          token=token, image_upload=(ICON_TYPES[path.suffix.lower()], data))
+    media_id = result["displayIcon"]["mediaId"]
+    if not isinstance(media_id, str) or not media_id:
+        raise YattaError("Yoto returned no icon media ID.")
+    return f"yoto:#{media_id}"
+
+
+def folder_manifest(folder):
+    def natural_order(path):
+        return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", path.name.casefold())]
+
+    files = sorted((p for p in folder.iterdir() if p.is_file() and not p.name.startswith(".")),
+                   key=lambda p: p.name)
+    tracks = []
+    for path in sorted(files, key=natural_order):
+        if path.suffix.lower() not in AUDIO_TYPES:
+            continue
+        track = {"file": path.name, "title": path.stem}
+        icons = [p for p in files if p.stem.casefold() == path.stem.casefold()
+                 and p.suffix.lower() in ICON_TYPES]
+        if len(icons) > 1:
+            raise YattaError(f"Multiple icons match {path.name}. Choose one in a JSON manifest.")
+        if icons:
+            track["icon"] = icons[0].name
+        tracks.append(track)
+    return {"title": folder.resolve().name, "tracks": tracks}
+
+
+def local_file(root, name):
+    if not isinstance(name, str) or not name.strip() or "\0" in name:
+        raise YattaError("Expected a nonempty file path.")
+    path = root / name
+    if Path(name).is_absolute() or not path.resolve().is_relative_to(root.resolve()):
+        raise YattaError(f"Use a relative path inside the playlist folder for {name}.")
+    if not path.is_file() or not path.stat().st_size:
+        raise YattaError(f"Missing or empty file: {name}")
+    with path.open("rb") as stream:
+        stream.read(1)
+    return path
+
+
+def load_manifest(source, title=None):
+    if source.is_dir():
+        root, manifest = source, folder_manifest(source)
+    else:
+        root = source.parent
+        try:
+            manifest = json.loads(source.read_text(encoding="utf-8"))
+        except ValueError as error:
+            raise YattaError(f"Invalid JSON in {source}: {error}") from error
+    if not isinstance(manifest, dict) or manifest.keys() - {"title", "tracks"}:
+        raise YattaError("Expected a JSON object with title and tracks.")
+    title = manifest.get("title") if title is None else title
+    if not isinstance(title, str) or not 1 <= len(title.strip()) <= 140:
+        raise YattaError("Supply a playlist title of 1–140 characters.")
+    tracks = manifest.get("tracks")
+    if not isinstance(tracks, list) or not 1 <= len(tracks) <= 100:
+        raise YattaError("Expected 1–100 tracks in the playlist.")
+    seen = set()
+    for index, track in enumerate(tracks, 1):
+        try:
+            if not isinstance(track, dict) or track.keys() - {"file", "title", "icon"}:
+                raise YattaError("Expected file and optional title and icon fields.")
+            path = local_file(root, track.get("file"))
+            check_audio(path)
+            name = track.get("title", path.stem)
+            if not isinstance(name, str) or not name.strip():
+                raise YattaError("Expected a nonempty track title.")
+            track["title"] = name.strip()
+            identity = (path.resolve(), track["title"])
+            if identity in seen:
+                raise YattaError(f"Duplicate recording {path.name} with the same title.")
+            seen.add(identity)
+            if "icon" in track:
+                icon = local_file(root, track["icon"])
+                if icon.suffix.lower() not in ICON_TYPES:
+                    raise YattaError("Use PNG, GIF or JPEG for the icon.")
+        except YattaError as error:
+            raise YattaError(f"Track {index}: {error}") from error
+    return root, {"title": title.strip(), "tracks": tracks}
+
+
+def publish_batch(root, manifest, session):
+    card = new_card(manifest["title"])
+    tracks = manifest["tracks"]
+    icons = {}
+    keys = set()
+    token = access_token(session, write=True)
+    check_new_title(card["title"], request_json(f"{API_URL}/content/mine", token=token)["cards"])
+    for index, track in enumerate(tracks, 1):
+        path = root / track["file"]
+        print(f"[{index}/{len(tracks)}] {track['title']}", file=sys.stderr, flush=True)
+        try:
+            audio = path.read_bytes()
+            key = recording_key(track["title"], audio)
+            if key in keys:
+                raise YattaError("Duplicate audio with the same track title.")
+            keys.add(key)
+            token = access_token(session, write=True)
+            transcode = upload_audio(audio, AUDIO_TYPES[path.suffix.lower()], token)
+            del audio
+            icon = DEFAULT_ICON
+            if "icon" in track:
+                image = root / track["icon"]
+                if image not in icons:
+                    icons[image] = upload_icon(image, access_token(session, write=True))
+                icon = icons[image]
+            add_chapter(card, key, track["title"], transcode, icon)
+        except (YattaError, OSError) as error:
+            raise YattaError(f"Track {index} ({path.name}): {error}") from error
+    token = access_token(session, write=True)
+    check_new_title(card["title"], request_json(f"{API_URL}/content/mine", token=token)["cards"])
+    saved_id, title = save_card(card, token)
+    print(f"{saved_id}\t{title}\t{len(tracks)} tracks")
 
 
 def main():
@@ -358,6 +514,10 @@ def main():
     for command in (create, append):
         command.add_argument("audio", type=Path, help="Local MP3, M4A, or WAV file")
         command.add_argument("--track-title", help="Track title, defaults to the filename without its extension")
+    batch = commands.add_parser("batch", help="Create one playlist from a folder or ordered JSON manifest")
+    batch.add_argument("source", type=Path, help="Folder of recordings or a JSON manifest")
+    batch.add_argument("--title", help="Override the folder name or manifest title")
+    batch.add_argument("--dry-run", action="store_true", help="Print editable JSON without signing in or uploading")
     args = parser.parse_args()
     session = Path.home() / ".config" / "yatta" / "session.json"
 
@@ -370,6 +530,15 @@ def main():
             with session_lock(session):
                 save_session(session, form, scopes=scopes, required_scope=WRITE_SCOPE if args.write else None)
             print("Signed in to Yoto.")
+            return 0
+
+        if args.command == "batch":
+            root, manifest = load_manifest(args.source, args.title)
+            if args.dry_run:
+                print(json.dumps(manifest, indent=2, ensure_ascii=False))
+            else:
+                with session_lock(session.with_name("playlist.json")):
+                    publish_batch(root, manifest, session)
             return 0
 
         if args.command in ("create", "append"):

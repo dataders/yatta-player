@@ -1,0 +1,4 @@
+interface:
+  display_name: "Yoto Cards"
+  short_description: "Make Yoto playlists, pixel icons and thermal labels"
+  default_prompt: "Use $yoto-cards to turn this MP3 folder into private Yoto playlists with artwork, progress bars and printable labels."
